@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""FMG bridge on RDK X5: armband link status + intent -> actuator forwarding.
+"""FMG bridge on RDK X5: armband link + detector page + intent -> actuator.
 
 Link: prefers ESP32 USB CDC (send 'u', binary 20-byte frames @200 Hz);
 falls back to BLE (FMG-Band, bleak). Frame format: docs/PROTOCOL.md in
 ddc2026-fmg (AA 55 seq ch1..ch8 crc8).
 
-Intent in: POST /api/intent {"cmd": "grip"|"release"} (CORS *) — called by
-the LDA detector page. Forwarded to the actuator backend(s) in config:
+Serves the FMG detector page (fmg_live.html: LDA calibration + intent
+recognition in the browser) at /live, with the same SSE /stream and
+recording API as the vendor fmg_live.py — the page POSTs each glove
+command back to /api/intent, same origin.
+
+Intent in: POST /api/intent {"cmd": "grip"|"release"} (CORS *). Forwarded
+to the actuator backend(s) in config:
   grip    -> servo /api/macro grip      | pneumatic /api/macro grip
   release -> servo /api/macro open      | pneumatic /api/macro release
 
 Serves status page on 0.0.0.0:8082. Config: fmg_config.json.
+Recordings: ./recordings/*.csv (200 Hz, labelled; used to train the LDA).
 """
 import asyncio
 import glob
+import itertools
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -26,23 +34,33 @@ import serial
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONF_PATH = os.path.join(BASE, 'fmg_config.json')
+REC_DIR = os.path.join(BASE, 'recordings')
 
 SERVO_API = 'http://127.0.0.1:8081/api/macro'
 PNEU_API = 'http://127.0.0.1:8080/api/macro'
 BLE_NAME = 'FMG-Band'
 BLE_FRAMES_UUID = '7fa40002-fa32-4c6a-99b4-599d4fe322ef'
 FRAME = 20
+BUF_KEEP = 200 * 120   # two minutes of frames for the detector page
+PINS = 'ch1..ch8 = GPIO1..GPIO8'
+LABELS = ('rest', 'grip', 'release', 'other')
 
 DEFAULT_CONF = {'backend': 'servo'}   # servo | pneumatic | both | off
 
 _conf = None
-_link = {'source': None, 'fps': 0.0, 'mv': [0] * 8, 'lost': 0, 'bad': 0,
-         'last_seq': None, 'error': None}
+_link = {'source': None, 'port': None, 'fps': 0.0, 'mv': [0] * 8, 'lost': 0,
+         'bad': 0, 'last_seq': None, 'error': None}
 _intent = {'last': None, 'ts': 0.0}
 _log = deque(maxlen=20)
 _frame_count = 0
 _fps_tick = time.time()
 _usb_active = threading.Event()
+_usb_ser = None
+_buf = deque(maxlen=BUF_KEEP)   # (seq, ch1..ch8) for the SSE relay
+_buf_lock = threading.Lock()
+_total = 0
+_label = 'rest'
+_rec = None   # {'file', 'name', 't0', 'rows'}
 
 
 def load_conf():
@@ -72,12 +90,95 @@ def crc8(data):
 
 
 def on_frame(seq, mv):
-    global _frame_count
+    global _frame_count, _total
     if _link['last_seq'] is not None:
         _link['lost'] += ((seq - _link['last_seq']) & 0xFF) - 1
     _link['last_seq'] = seq
     _link['mv'] = mv
     _frame_count += 1
+    with _buf_lock:
+        _buf.append((seq, *mv))
+        _total += 1
+        if _rec:
+            _rec['file'].write(
+                f"{time.time() - _rec['t0']:.4f},{seq},{_label},"
+                + ','.join(map(str, mv)) + '\n')
+            _rec['rows'] += 1
+
+
+def live_status():
+    """Status dict in the shape the detector page (fmg_live.html) expects."""
+    with _buf_lock:
+        rec = None
+        if _rec:
+            rec = {'name': _rec['name'], 'rows': _rec['rows'],
+                   'secs': round(time.time() - _rec['t0'], 1)}
+    return {'connected': _link['source'] is not None,
+            'port': _link['port'] or '',
+            'error': _link['error'] or '', 'frames': _total,
+            'crc_err': _link['bad'], 'dropped': _link['lost'],
+            'rate': _link['fps'], 'stats': '',
+            'label': _label, 'rec': rec, 'pins': PINS}
+
+
+def rec_start(note=''):
+    global _rec
+    os.makedirs(REC_DIR, exist_ok=True)
+    name = time.strftime('%Y%m%d-%H%M%S') + '.csv'
+    fh = open(os.path.join(REC_DIR, name), 'w')
+    fh.write(f'# FMG recording, 200 Hz, millivolts. Pins: {PINS}\n')
+    if note:
+        fh.write(f'# note: {note}\n')
+    fh.write('t_s,seq,label,' + ','.join(f'ch{i}' for i in range(1, 9)) + '\n')
+    with _buf_lock:
+        if _rec:
+            _rec['file'].close()
+        _rec = {'file': fh, 'name': name, 't0': time.time(), 'rows': 0}
+    return name
+
+
+def rec_stop():
+    global _rec
+    with _buf_lock:
+        r, _rec = _rec, None
+    if r:
+        r['file'].close()
+        return r['name']
+    return None
+
+
+def rec_note(path):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            for _ in range(3):
+                line = fh.readline()
+                if line.startswith('# note:'):
+                    return line[7:].strip()
+    except OSError:
+        pass
+    return ''
+
+
+def recordings():
+    if not os.path.isdir(REC_DIR):
+        return []
+    out = []
+    for n in sorted(os.listdir(REC_DIR), reverse=True):
+        if n.endswith('.csv'):
+            fp = os.path.join(REC_DIR, n)
+            out.append({'name': n, 'kb': round(os.path.getsize(fp) / 1024, 1),
+                        'note': rec_note(fp)})
+    return out
+
+
+def send_cmd(c):
+    """Forward a one-letter firmware command over USB (no-op on BLE)."""
+    s = _usb_ser
+    if s:
+        try:
+            s.write(c.encode())
+        except Exception:
+            pass
 
 
 def feed_bytes(buf):
@@ -104,6 +205,7 @@ def feed_bytes(buf):
 
 def usb_source():
     """Probe tty ports for the ESP32 binary stream; read frames."""
+    global _usb_ser
     while True:
         ser = None
         for port in sorted(glob.glob('/dev/ttyACM*') + glob.glob('/dev/ttyUSB*')):
@@ -117,7 +219,9 @@ def usb_source():
                 if b'\xAA\x55' in probe:
                     ser = s
                     _usb_active.set()
+                    _usb_ser = s
                     _link['source'] = 'usb'
+                    _link['port'] = port
                     _link['error'] = None
                     _link['last_seq'] = None
                     break
@@ -143,9 +247,11 @@ def usb_source():
             ser.close()
         except Exception:
             pass
+        _usb_ser = None
         _usb_active.clear()
         if _link['source'] == 'usb':
             _link['source'] = None
+            _link['port'] = None
         time.sleep(1)
 
 
@@ -171,6 +277,7 @@ def ble_source():
                         dev, disconnected_callback=lambda _: gone.set()) as c:
                     await c.start_notify(BLE_FRAMES_UUID, on_notify)
                     _link['source'] = 'ble'
+                    _link['port'] = f'Bluetooth {BLE_NAME} ({dev.address})'
                     _link['error'] = None
                     _link['last_seq'] = None
                     while not gone.is_set() and not _usb_active.is_set():
@@ -179,6 +286,7 @@ def ble_source():
                 _link['error'] = f'BLE: {e}'
             if _link['source'] == 'ble':
                 _link['source'] = None
+                _link['port'] = None
             await asyncio.sleep(1)
 
     try:
@@ -280,7 +388,7 @@ PAGE = r"""<!doctype html>
 <body>
 <main>
   <h1>FMG 桥接 <span class="badge" id="conn">…</span></h1>
-  <div class="sub">RDK X5 · 臂环 → 意图 → 执行端 · <span id="clock"></span></div>
+  <div class="sub">RDK X5 · 臂环 → 意图 → 执行端 · <a href="/live" style="color:#1565c0">检测/校准页 ↗</a> · <span id="clock"></span></div>
 
   <div class="card">
     <h2>臂环链路</h2>
@@ -387,39 +495,105 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
         self.end_headers()
 
+    def _send(self, body, ctype, code=200, extra=None):
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Content-Length', str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_file(self, name, ctype):
+        fp = os.path.join(BASE, name)
+        if not os.path.isfile(fp):
+            return self._json({'ok': False, 'error': f'{name} not deployed'}, 404)
+        with open(fp, 'rb') as fh:
+            self._send(fh.read(), ctype)
+
+    def stream(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        idx = max(0, _total - 2000)   # start with the last 10 s
+        try:
+            while True:
+                with _buf_lock:
+                    n = min(_total - idx, len(_buf))
+                    rows = (list(itertools.islice(_buf, len(_buf) - n, len(_buf)))
+                            if n > 0 else [])
+                    idx = _total
+                msg = json.dumps({'s': rows, 'st': live_status()},
+                                 separators=(',', ':'))
+                self.wfile.write(f'data: {msg}\n\n'.encode())
+                self.wfile.flush()
+                time.sleep(0.05)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def do_GET(self):
-        if self.path == '/' or self.path.startswith('/index'):
-            body = PAGE.encode('utf-8')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path == '/api/status':
+        path = self.path.split('?')[0]
+        if path == '/' or path.startswith('/index'):
+            self._send(PAGE.encode('utf-8'), 'text/html; charset=utf-8')
+        elif path in ('/live', '/live.html'):
+            self._serve_file('fmg_live.html', 'text/html; charset=utf-8')
+        elif path in ('/wiring', '/wiring.html'):
+            self._serve_file('wiring.html', 'text/html; charset=utf-8')
+        elif path == '/stream':
+            self.stream()
+        elif path == '/api/status':
             self._json({'ok': True, **_link, 'backend': _conf['backend'],
                         'last_intent': (_log[0] if _log else None),
                         'log': list(_log)[:10],
                         'actuators': actuator_health()})
-        elif self.path == '/api/config':
+        elif path == '/api/config':
             self._json(_conf)
+        elif path == '/api/recordings':
+            self._json(recordings())
+        elif re.fullmatch(r'/recordings/[0-9-]+\.csv', path):
+            fp = os.path.join(REC_DIR, os.path.basename(path))
+            if os.path.isfile(fp):
+                with open(fp, 'rb') as fh:
+                    self._send(fh.read(), 'text/csv', extra={
+                        'Content-Disposition':
+                        f'attachment; filename="{os.path.basename(fp)}"'})
+            else:
+                self._json({'ok': False, 'error': 'not found'}, 404)
         else:
             self._json({'ok': False, 'error': 'not found'}, 404)
 
     def do_POST(self):
+        global _label
         try:
             body = self._body()
         except Exception:
             return self._json({'ok': False, 'error': 'bad json'}, 400)
-        if self.path == '/api/intent':
+        path = self.path.split('?')[0]
+        if path == '/api/intent':
             cmd = body.get('cmd')
             if cmd == 'open':
                 cmd = 'release'
             results = do_intent(cmd)
             self._json({'ok': True, 'results': results})
-        elif self.path == '/api/config':
+        elif path == '/api/config':
             if 'backend' in body and body['backend'] in ('servo', 'pneumatic', 'both', 'off'):
                 _conf['backend'] = body['backend']
                 save_conf()
+            self._json({'ok': True})
+        elif path == '/api/label':
+            if body.get('label') in LABELS:
+                _label = body['label']
+            self._json({'ok': True})
+        elif path == '/api/record':
+            note = ' '.join(str(body.get('note') or '').split())[:120]
+            name = rec_start(note) if body.get('action') == 'start' else rec_stop()
+            self._json({'ok': True, 'name': name})
+        elif path == '/api/cmd':
+            if body.get('c') == 's':
+                send_cmd('s')
             self._json({'ok': True})
         else:
             self._json({'ok': False, 'error': 'not found'}, 404)

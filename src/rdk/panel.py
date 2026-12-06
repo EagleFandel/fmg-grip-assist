@@ -90,6 +90,7 @@ PAGE = r"""<!doctype html>
       </select>
       <button class="small" onclick="intent('grip')">模拟 握紧</button>
       <button class="small" onclick="intent('release')">模拟 张开</button>
+      <button class="small" onclick="document.getElementById('l3').click()">检测/校准页 ↗</button>
     </div>
     <div class="log" id="log"></div>
   </div>
@@ -129,7 +130,7 @@ PAGE = r"""<!doctype html>
   </div>
 
   <div class="links">
-    独立页面：<a id="l0" target="_blank">气动 :8080</a><a id="l1" target="_blank">舵机 :8081</a><a id="l2" target="_blank">FMG 桥接 :8082</a>
+    独立页面：<a id="l0" target="_blank">气动 :8080</a><a id="l1" target="_blank">舵机 :8081</a><a id="l2" target="_blank">FMG 桥接 :8082</a><a id="l3" target="_blank">FMG 检测/校准 ↗</a>
   </div>
 </main>
 <div id="toast"></div>
@@ -215,6 +216,7 @@ async function refresh() {
 }
 for (const [id, port] of [['l0', 8080], ['l1', 8081], ['l2', 8082]])
   document.getElementById(id).href = location.protocol + '//' + location.hostname + ':' + port;
+document.getElementById('l3').href = location.protocol + '//' + location.hostname + ':8082/live';
 refresh();
 setInterval(refresh, 500);
 setInterval(() => document.getElementById('clock').textContent = new Date().toLocaleTimeString(), 1000);

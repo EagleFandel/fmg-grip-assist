@@ -78,4 +78,69 @@ _, _, r, _ = call(8082, '/api/status')
 check('T8 FMG link up', r.get('source') in ('usb', 'ble'),
       f"source={r.get('source')} fps={r.get('fps')} lost={r.get('lost')} bad={r.get('bad')}")
 
+
+def get_raw(port, path, timeout=3):
+    url = f'http://127.0.0.1:{port}{path}'
+    return urllib.request.urlopen(url, timeout=timeout)
+
+
+# T9: detector page + recording API (the /live closed loop)
+try:
+    html = get_raw(8082, '/live').read().decode('utf-8')
+    hook = "post('/api/intent',{cmd:e})" in html
+    check('T9 /live serves detector page',
+          'FMG live' in html and hook,
+          f'{len(html)} bytes, hook={hook}')
+except Exception as e:
+    check('T9 /live serves detector page', False, repr(e))
+
+try:
+    html = get_raw(8082, '/wiring').read().decode('utf-8')
+    check('T9 /wiring serves wiring guide', len(html) > 1000, f'{len(html)} bytes')
+except Exception as e:
+    check('T9 /wiring serves wiring guide', False, repr(e))
+
+try:
+    st, _, r, _ = call(8082, '/api/label', {'label': 'grip'})
+    check('T9 /api/label', r.get('ok') is True)
+    _, _, r, _ = call(8082, '/api/record', {'action': 'start', 'note': 'smoke test'})
+    rec_name = r.get('name')
+    time.sleep(1.5)
+    _, _, r, _ = call(8082, '/api/record', {'action': 'stop'})
+    call(8082, '/api/label', {'label': 'rest'})
+    ok_rec = bool(rec_name) and r.get('name') == rec_name
+    check('T9 record start/stop', ok_rec, f'name={rec_name}')
+    csv = get_raw(8082, f'/recordings/{rec_name}').read().decode('utf-8')
+    rows = [l for l in csv.splitlines() if l and l[0] not in '#t']
+    check('T9 recording has labelled rows',
+          len(rows) > 100 and ',grip,' in csv and '# note: smoke test' in csv,
+          f'{len(rows)} rows')
+    _, _, r, _ = call(8082, '/api/recordings')
+    check('T9 /api/recordings lists it',
+          any(x.get('name') == rec_name for x in r),
+          f'{len(r)} file(s)')
+except Exception as e:
+    check('T9 recording API', False, repr(e))
+
+try:
+    resp = get_raw(8082, '/stream', timeout=5)
+    t0 = time.time()
+    raw = b''
+    while time.time() - t0 < 2 and len(raw) < 65536:
+        raw += resp.read1(4096) if hasattr(resp, 'read1') else resp.read(4096)
+    resp.close()
+    msgs = [json.loads(l[5:]) for l in raw.decode('utf-8', 'ignore').splitlines()
+            if l.startswith('data:')]
+    check('T9 /stream SSE frames',
+          len(msgs) >= 10 and any(m['s'] for m in msgs),
+          f'{len(msgs)} msgs in 2s')
+    st = msgs[-1]['st'] if msgs else {}
+    need = ('connected', 'port', 'error', 'frames', 'crc_err', 'dropped',
+            'rate', 'stats', 'label', 'rec', 'pins')
+    check('T9 /stream status shape',
+          all(k in st for k in need),
+          f"connected={st.get('connected')} rate={st.get('rate')} port={st.get('port')}")
+except Exception as e:
+    check('T9 /stream SSE', False, repr(e))
+
 print(f'\n{ok} passed, {fail} failed', flush=True)

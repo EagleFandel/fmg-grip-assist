@@ -19,23 +19,30 @@ DDC 2026 地瓜机器人黑客松（2026-12-05—07 · 上海张江科学会堂�
       │
       ▼
 ESP32-S3（200 Hz 采样，20 字节帧）
-      │  BLE / USB / UART（三链路同帧格式，见 fmg/docs/PROTOCOL.md）
+      │  BLE / USB（同帧格式，见 fmg/docs/PROTOCOL.md）
       ▼
-RDK X5（意图接收与执行调度）
-      ├── 方案 A：气动软体手套
+RDK X5 桥接 fmg_bridge（:8082，USB 优先 / BLE 兜底，独占臂环链路）
+      │  SSE /stream（200 Hz 帧流）
+      ▼
+检测页 http://<rdk>:8082/live（浏览器内 LDA 校准 + 意图识别，含 3D 动作示范）
+      │  每次佩戴跑一次 45 秒信号测试即自动训练检测器
+      │  POST /api/intent {"cmd":"grip"|"release"}（同源）
+      ▼
+fmg_bridge 转发（执行端可选：舵机 / 气动 / 两路 / 仅监听）
+      ├── 方案 A：气动软体手套（:8080）
       │     LibreZoo voloo 可编程直流开关 ×2
       │     → 370 气泵 + 常开电磁阀（软件 PWM 实现慢充/点放）
-      │     网页控制端 http://<rdk>:8080
       │
-      └── 方案 B：舵机外骨骼
+      └── 方案 B：舵机外骨骼（:8081）
             微雪 Bus Servo Adapter A（USB→半双工串口总线）
             → ST3215 总线舵机（30 kg·cm）驱动 Penn Figueroa 外骨骼
-            网页控制端 http://<rdk>:8081
+
+总控面板 http://<rdk>:8083（聚合三路状态 + 手动控制 + 检测页直达）
 ```
 
 两路执行端是**并行备选方案**（不是串联），共用同一意图输入。
-FMG → 执行端的自动桥接（`fmg_bridge`，意图指令直接驱动舵机/气路）**开发中**；
-当前通过两张网页手动触发全部动作，接口已就位。
+全闭环已上线：戴臂环 → 校准 → 握拳/张开意图 → 舵机/气动动作，
+意图识别在浏览器内完成（LDA，每次佩戴重新训练），执行调度在 RDK。
 
 ## 成员与贡献
 
@@ -76,23 +83,30 @@ FMG → 执行端的自动桥接（`fmg_bridge`，意图指令直接驱动舵机
 ## 快速开始
 
 ```bash
-# RDK X5 上（需 pyserial；voloo 二进制需单独部署到 /root/bin/voloo）
+# RDK X5 上（需 pyserial、bleak；voloo 二进制需单独部署到 /root/bin/voloo）
 python3 src/rdk/switch_control.py   # 气动控制页 :8080
 python3 src/rdk/servo_control.py    # 舵机控制页 :8081
+python3 src/rdk/fmg_bridge.py       # FMG 桥接 + 检测页 :8082（检测页在 /live）
+python3 src/rdk/panel.py            # 总控面板 :8083
 python3 src/rdk/servo_probe.py scan /dev/ttyACM2  # 扫描舵机
+python3 src/rdk/smoke_test.py       # 整机冒烟测试（18 项）
 
 # systemd 常驻（RDK 上执行）
 bash scripts/install-switchctl-service.sh
 bash scripts/install-servoctl-service.sh
+bash scripts/install-fmgbridge-service.sh
+bash scripts/install-panel-service.sh
 ```
+
+演示入口：总控面板 `http://<rdk>:8083`；FMG 校准与意图识别 `http://<rdk>:8082/live`。
 
 ## 目录
 
 ```
-src/rdk/        RDK X5 控制端（气动 + 舵机两张网页 + 探测工具）
+src/rdk/        RDK X5 控制端（气动/舵机/桥接/面板四张网页 + 探测工具 + 冒烟测试）
 scripts/        systemd 服务安装脚本
 fmg/            FMG 臂环固件/协议/接收器（副本，源自 github.com/dd2mf/ddc2026-fmg）
-docs/           架构详述、AI 原生开发记录
+docs/           架构详述、联调指南、AI 原生开发记录
 ```
 
 ## License
