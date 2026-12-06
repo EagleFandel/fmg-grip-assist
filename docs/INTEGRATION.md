@@ -63,3 +63,40 @@ function sendGlove(cmd) { // cmd: "grip" | "release"
 5. 先在桥接页面点「模拟 握紧/张开」确认执行端动作
 6. 队友戴臂环重新训练 LDA（每次佩戴都要重训）
 7. 正式跑：意图 → 桥接 → 执行端，桥接页面可看到意图日志
+
+## 故障排查（12-07 凌晨联调实录）
+
+### BLE 连不上：重启服务留下的僵连接
+
+`systemctl restart fmgbridge` 会杀掉进程但 BlueZ 的 BLE 连接不会自动断，
+臂环仍认为有客户端而停止广播，表现为 bleak 扫描找不到、bluetoothctl
+显示 `Connected: yes`。恢复顺序：
+
+```sh
+bluetoothctl disconnect 8C:45:98:8A:76:FD   # 断 BlueZ 侧的僵连接
+python3 /root/grasp/esp32_reset.py          # RTS 脉冲重启 ESP32（接 native USB 时）
+systemctl restart fmgbridge
+```
+
+若断开后仍连不上，基本是 ESP32 的 BLE 协议栈已乱，必须 `esp32_reset.py`
+重启芯片（或重新上电）。
+
+### ESP32 native USB 口写不进去（CDC-on-boot 关闭）
+
+臂环固件如果编译时 *USB CDC On Boot = Disabled*，native USB 口只暴露
+USB-JTAG 调试单元（303a:1001）：能打开、能收控制线，但数据写入会阻塞
+超时，`Serial` 实际走另一个 USB-C 口（UART 桥接芯片，枚举为 ttyUSB*）。
+两个选择：把线插到另一个 USB-C 口，或重刷固件时打开 CDC On Boot。
+RTS 复位（`esp32_reset.py`）两个口都能用。
+
+### 舵机扫描被 ESP32 端口卡死
+
+`servo_control.py` 掉线重扫时会往每个 ttyACM 写 ping。往 ESP32 口（见上）
+写会永久阻塞（pyserial 默认无写超时），扫描线程卡死并占住串口锁，
+表现为 /api/macro 全部超时。修复：扫口时 `write_timeout=0.5`，且扫描
+不持锁（2026-12-07 已修）。
+
+### 舵机间歇性失联
+
+舵机应答会突然全部消失（所有波特率 ping 不通），过一阵又恢复，
+适配器本身不重新枚举——是舵机侧 12V 供电/总线线接触不良，查电源接头。

@@ -42,6 +42,7 @@ _intent = {'last': None, 'ts': 0.0}
 _log = deque(maxlen=20)
 _frame_count = 0
 _fps_tick = time.time()
+_usb_active = threading.Event()
 
 
 def load_conf():
@@ -101,16 +102,13 @@ def feed_bytes(buf):
     return buf
 
 
-def usb_source(stop_ble):
+def usb_source():
     """Probe tty ports for the ESP32 binary stream; read frames."""
     while True:
-        if _link['source'] == 'ble':
-            time.sleep(2)
-            continue
         ser = None
         for port in sorted(glob.glob('/dev/ttyACM*') + glob.glob('/dev/ttyUSB*')):
             try:
-                s = serial.Serial(port, 115200, timeout=0.1)
+                s = serial.Serial(port, 115200, timeout=0.1, write_timeout=1)
                 s.reset_input_buffer()
                 s.write(b'u')
                 s.flush()
@@ -118,6 +116,7 @@ def usb_source(stop_ble):
                 probe = s.read(200)
                 if b'\xAA\x55' in probe:
                     ser = s
+                    _usb_active.set()
                     _link['source'] = 'usb'
                     _link['error'] = None
                     _link['last_seq'] = None
@@ -144,7 +143,9 @@ def usb_source(stop_ble):
             ser.close()
         except Exception:
             pass
-        _link['source'] = None
+        _usb_active.clear()
+        if _link['source'] == 'usb':
+            _link['source'] = None
         time.sleep(1)
 
 
@@ -153,7 +154,7 @@ def ble_source():
     async def run():
         from bleak import BleakClient, BleakScanner
         while True:
-            if _link['source'] == 'usb':
+            if _usb_active.is_set():
                 await asyncio.sleep(2)
                 continue
             try:
@@ -172,10 +173,12 @@ def ble_source():
                     _link['source'] = 'ble'
                     _link['error'] = None
                     _link['last_seq'] = None
-                    await gone.wait()
+                    while not gone.is_set() and not _usb_active.is_set():
+                        await asyncio.sleep(0.5)
             except Exception as e:
                 _link['error'] = f'BLE: {e}'
-            _link['source'] = None
+            if _link['source'] == 'ble':
+                _link['source'] = None
             await asyncio.sleep(1)
 
     try:
@@ -425,7 +428,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     load_conf()
     threading.Thread(target=fps_counter, daemon=True).start()
-    threading.Thread(target=usb_source, args=(None,), daemon=True).start()
+    threading.Thread(target=usb_source, daemon=True).start()
     try:
         import bleak  # noqa: F401
         threading.Thread(target=ble_source, daemon=True).start()

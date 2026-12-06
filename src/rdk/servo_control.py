@@ -117,7 +117,8 @@ def find_servo():
     sid = _conf['servo_id']
     for port in sorted(glob.glob('/dev/ttyACM*') + glob.glob('/dev/ttyUSB*')):
         try:
-            ser = serial.Serial(port, _conf['baud'], timeout=0.05)
+            ser = serial.Serial(port, _conf['baud'], timeout=0.05,
+                                write_timeout=0.5)
         except Exception:
             continue
         try:
@@ -160,9 +161,10 @@ def poller():
     fails = 0
     while True:
         if _ser is None:
+            new_ser = find_servo()
             with _ser_lock:
-                _ser = find_servo()
-            if _ser is None:
+                _ser = new_ser
+            if new_ser is None:
                 time.sleep(2)
                 continue
         with _ser_lock:
