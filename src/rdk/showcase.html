@@ -275,6 +275,7 @@ async function poll() {
     } else {
       $('#servoState').textContent = '离线';
       $('#servoState').className = 'off';
+      $('#servoBar').style.width = '0%';
       $('#servoKv').textContent = '检查 12V 供电与总线连接';
     }
 
