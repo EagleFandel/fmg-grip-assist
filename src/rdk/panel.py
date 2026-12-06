@@ -9,8 +9,11 @@ Serves on 0.0.0.0:8083. If this panel dies, the underlying services keep
 running; use their own pages directly as fallback.
 """
 import json
+import os
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = os.path.dirname(os.path.abspath(__file__))
 
 PORTS = {8080: 'pneu', 8081: 'servo', 8082: 'fmg'}
 
@@ -130,7 +133,7 @@ PAGE = r"""<!doctype html>
   </div>
 
   <div class="links">
-    独立页面：<a id="l0" target="_blank">气动 :8080</a><a id="l1" target="_blank">舵机 :8081</a><a id="l2" target="_blank">FMG 桥接 :8082</a><a id="l3" target="_blank">FMG 检测/校准 ↗</a>
+    <a href="/">← 返回演示页</a>　独立页面：<a id="l0" target="_blank">气动 :8080</a><a id="l1" target="_blank">舵机 :8081</a><a id="l2" target="_blank">FMG 桥接 :8082</a><a id="l3" target="_blank">FMG 检测/校准 ↗</a>
   </div>
 </main>
 <div id="toast"></div>
@@ -243,7 +246,20 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == '/' or self.path.startswith('/index'):
+        path = self.path.split('?')[0]
+        if path == '/' or path.startswith('/index'):
+            show = os.path.join(BASE, 'showcase.html')
+            if os.path.isfile(show):
+                with open(show, 'rb') as fh:
+                    body = fh.read()
+            else:
+                body = PAGE.encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == '/console':
             body = PAGE.encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
