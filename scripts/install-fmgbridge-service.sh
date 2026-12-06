@@ -11,6 +11,9 @@ Environment=HOME=/root
 ExecStart=/usr/bin/python3 /root/grasp/fmg_bridge.py
 Restart=always
 RestartSec=2
+# Process death does not drop the BlueZ ACL connection; without this the band
+# thinks it still has a client and stops advertising after every restart.
+ExecStopPost=/usr/bin/bluetoothctl disconnect 8C:45:98:8A:76:FD
 
 [Install]
 WantedBy=multi-user.target

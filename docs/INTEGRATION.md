@@ -56,7 +56,8 @@ function sendGlove(cmd) { // cmd: "grip" | "release"
 
 ## 联调检查清单（明天上午）
 
-1. RDK 上 `systemctl status fmgbridge servoctl switchctl` 三个服务都 active
+0. **演示入口：总控面板 `http://<RDK>:8083`**（FMG 状态 + 意图 + 舵机 + 气动一页总控；它只是聚合代理，挂了就退回 8080/8081/8082 独立页面）
+1. RDK 上 `systemctl status fmgbridge servoctl switchctl panel` 四个服务都 active
 2. 舵机 12V 供电恢复，:8081 页面显示位置/负载正常
 3. 桥接页面选执行端（建议先「舵机」单路）
 4. 队友检测页面加好 `sendGlove` 挂钩，`GLOVE_URL` 改成现场 RDK 的实际 IP
