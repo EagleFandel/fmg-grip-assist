@@ -98,7 +98,9 @@ bash scripts/install-fmgbridge-service.sh
 bash scripts/install-panel-service.sh
 ```
 
-演示入口：总控面板 `http://<rdk>:8083`；FMG 校准与意图识别 `http://<rdk>:8082/live`。
+演示入口：展台演示页 `http://<rdk>:8083`（意图状态球 + 8 通道实时信号 + 执行端状态，
+AI for Good 风格，给观众看）；调试控制台 `http://<rdk>:8083/console`（手动控制全部硬件）；
+FMG 校准与意图识别 `http://<rdk>:8082/live`。
 
 ## 目录
 
