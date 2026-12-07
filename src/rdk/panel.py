@@ -266,6 +266,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path in ('/experience', '/experience-dark'):
+            fname = 'experience-dark.html' if path == '/experience-dark' else 'experience.html'
+            fp = os.path.join(BASE, fname)
+            if os.path.isfile(fp):
+                with open(fp, 'rb') as fh:
+                    body = fh.read()
+            else:
+                body = f'<h1>{fname} 未部署</h1>'.encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == '/api/status':
             out = {'ok': True}
             for port, key in PORTS.items():
